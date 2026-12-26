@@ -1,0 +1,22 @@
+{
+  "questions": [
+    {
+      "id": "qb-redis-breakdown",
+      "role_slug": "backend_engineer",
+      "role_name": "后端开发工程师",
+      "content": "题目：Redis 缓存击穿怎么处理\n参考答案：互斥锁或逻辑过期"
+    }
+  ],
+  "cases": [
+    {
+      "query": "Redis 缓存击穿",
+      "role_slug": "backend_engineer",
+      "keywords": ["Redis"]
+    },
+    {
+      "query": "慢查询排查",
+      "role_slug": "backend_engineer",
+      "keywords": ["慢查询"]
+    }
+  ]
+}

@@ -1,0 +1,195 @@
+Offer Agent：从 V2 到 V3 做了哪些改动
+================================
+
+这份说明只写仓库里已经落地的部分。产品仍是一场有时长、主题数和轮数边界的 AI 模拟面试，主路径仍是：上传简历 → 配置 → 生成并确认计划 → 按轮面试 → 证据评估 → 练习建议。
+
+V3 不是换一套后端，也不是多考官集群。V2 的 Planning、Interview（OEDA 按轮回复图）、Evaluation 三个模块还在。新逻辑集中在 backend/app/v3/，再从现有入口挂进去。当前这些开关在 backend/app/core/config.py 里默认打开。把对应开关改回 false 并重启进程，主路径可以回到更接近 V2 的行为。路由是在进程启动时按开关注册的，改开关后需要重启。
+
+
+一、V2 里本来就有、没有当成 V3 新故事的东西
+------------------------------------------
+
+- FastAPI + LangGraph + React/Vite + SQLite + SSE
+- 规划、面试、评估三个模块分开
+- BM25 + Milvus Lite + RRF，题库，可选 LLM rerank
+- LangSmith tracing（不是 Dataset 实验本身）
+- JWT 多用户
+- 计划预览、重生成（额外最多 2 次）、确认。这套原来是两次 HTTP 之间的状态机，不是图内暂停
+- 规则和模板降级，测试里用 FailingLLMClient
+- 回复锁 reply_in_progress，SSE 回复流 /api/interviews/{id}/reply/stream
+- 能力项分数由证据规则算出。没有证据的主题状态是 unverified，分数是空
+- 面试回复图按轮编译，compile() 不带 checkpointer。45 分钟没有被折进一张可恢复大图
+
+
+二、V3 新增了什么
+----------------
+
+代码目录：backend/app/v3/。前端只加了实时通道辅助和报告待确认条，没有换框架，也没有拿掉 SSE。
+
+1. 图内计划确认（SessionGraph）
+
+文件：backend/app/v3/session_graph.py、checkpointer.py、routes.py
+开关：V3_SESSION_GRAPH_ENABLED，默认 true
+入口：POST /api/v3/interviews/{session_id}/plan-gate
+
+计划生成后，图在预览处 interrupt。恢复指令只有 confirm 或 regenerate。重生成次数仍由 V2 的 MAX_REGENERATIONS（额外 2 次）拒绝。确认之后，激活和每一轮回答仍走原来的服务和按轮回复图。
+
+检查点是自写的 SqliteSessionSaver，库文件与业务库分开：DATA_DIR/v3_session_checkpoints.db。没有新增 langgraph 的 sqlite 依赖。会话行的状态仍是产品真相，检查点只负责这次图暂停。
+
+计划确认这条图不处理报告修订。对 revise_report 会拒绝。报告修订走下面的独立入口。
+
+原来的 HTTP 计划接口还在：/api/interviews 的生成、重生成、确认没有删。
+
+2. 报告确认与叙事修订
+
+文件：backend/app/v3/report_routes.py、evaluation_merge.py
+开关：V3_REPORT_HITL_ENABLED，默认 true
+入口：POST /api/v3/interviews/{session_id}/report-review
+动作：revise 或 confirm
+
+评估算完后，会话先停在 evaluating，报告 review_state 为 pending，不立刻记学习结果。revise 只改总结、候选人复盘里的对应叙事，以及可选的练习建议说明。competencies 的 status 和 score 保持规则引擎的结果。最多 3 次，第 4 次返回 409。confirm 之后状态才到 completed，并记录学习结果。
+
+前端评估页只在 review_state 为 pending 时显示「修订叙事」和「确认报告」。
+
+这是独立的报告门禁，不是把整场面试放进同一张 interrupt 图。
+
+3. 进程内工具白名单（MCP 风格，不是 MCP Server）
+
+文件：backend/app/v3/tools/guard.py、registry.py
+
+@tool_guard 在进入函数体之前核对 worker。对不上就抛 ToolPermissionError。
+
+已经接到现有调用上的包装：
+
+- planning：规划检索的 BM25（search_planning_chunks）、写入计划前的 write_plan_body
+- interview：回复边界 evaluate_reply_boundary
+- evaluation：评估记忆投影 read_memory_projection
+
+面试身份不能检索规划语料，评估身份不能写计划正文。包装内部仍调用原来的 BM25、边界函数和记忆投影，没有另写一套检索或评分。
+
+没有接真实 MCP Server，也没有外部工具市场。
+
+4. 调用次数护栏和并发槽
+
+文件：backend/app/v3/runtime/limits.py
+开关：V3_COST_GUARD_ENABLED，默认 true
+默认上限：40 次调用，200000 估算字符，同时最多 8 个长任务（V3_LLM_CONCURRENCY）
+
+账是本场回复路径上的调用次数加估算字符（提示按 800 字估算），不是供应商 token 账单，也不是美元。触顶后写入结束原因 cost_guard_reached，会话进入 evaluating，HTTP 200，不返回 500。槽位占满时，同一时刻的另一路回复返回 409，而不是 500。
+
+原来的 reply_in_progress 会话锁还在。信号量是全站长任务的第二道限制。
+
+5. 注入拦截和输出修复
+
+文件：backend/app/v3/safety/input_guard.py、output_repair.py
+开关：V3_INPUT_GUARD_ENABLED，默认 true
+
+候选人回答和计划补充说明若命中一组固定模式（例如要求忽略以上指令、套出系统提示），在加锁和落库之前返回 400，不调用模型。这不是通用越狱过滤器。
+
+模型输出里的 <thinking> / <reasoning> 会从候选人可见文本里剥掉，只放进 assistant_meta.reasoning_log。JSON 先尝试围栏清洗和有限次修复，失败再走原来的解析；模型失败仍走规则或模板降级。候选人页面不展示思维链。
+
+6. 检索评测
+
+文件：backend/app/v3/eval/retrieval_harness.py、backend/scripts/eval_retrieval_v3.py
+
+复用原来的评测指标。未命中写入 failure_samples JSON。没有 LangSmith Key 时上传函数直接返回未上传，测试不会去打 LangSmith。默认检索公式没有改。本地向量仍是哈希向量，不是语义向量。
+
+7. WebSocket，同时保留 SSE
+
+文件：backend/app/v3/realtime/、frontend/src/services/realtime.ts
+开关：V3_REALTIME_WS_ENABLED，默认 true
+入口：/api/v3/realtime?token=
+
+消息类型：STREAM、INTERRUPT、RESUME、HEARTBEAT、ACK。
+RESUME 带 session_id 和 last_seq，按 messages.seq 补差，并带快照。
+HEARTBEAT 回 ACK。
+INTERRUPT 回 ACK，accepted 为 false，reason 为 not_supported。不能打断正在生成的回答。
+
+面试页在选项 v3_realtime_ws_enabled 为真时才连接，用于心跳和按序号补消息。逐条回复仍走原来的 SSE consumeEventStream。这不是模型逐 token 流。
+
+8. 进程内阶段信封
+
+文件：backend/app/v3/envelope.py、supervisor.py、mount.py
+开关：V3_SUPERVISOR_ENABLED，默认 true
+
+信封字段：id、from、to、type、payload、status、artifacts。
+目标只允许 planning、hitl、interview、evaluating、revise。
+计划生成成功停在 plan_ready，激活成功进入 active，评估失败停在 evaluating，不会被打回 active。
+
+它只选择下一状态。Worker 仍是原来的规划、面试、评估模块。没有跨进程 RPC，没有多考官。
+
+9. 难度建议、分层健康检查、脱敏
+
+难度：backend/app/v3/difficulty.py
+开关：V3_DIFFICULTY_HINT_ENABLED，默认 true
+纯函数，输入覆盖率和轮次，输出 decrease_difficulty、increase_difficulty、probe_detail 或 next_topic。建议写在决策上的 difficulty_suggestion。追问动作仍由原来的 Decide 和规则降级决定，建议不替换动作。
+
+健康检查：backend/app/v3/health.py
+开关：V3_HEALTH_DETAIL_ENABLED，默认 true
+/healthz 仍只返回 status 和 app。
+/healthz/detail 探测数据库、是否配置了 LLM Key、Milvus 文件能否打开。不发送补全请求。缺 Key 时 status 为 degraded，HTTP 200。
+
+脱敏：backend/app/v3/redaction.py
+开关：V3_REDACTION_ENABLED，默认 true
+日志里的邮箱和手机号会替换。简历上传日志和保存的文件名会先做文件名清洗。类型和短文本限制仍用原来的校验。
+
+10. 检索缓存和熔断
+
+文件：backend/app/v3/retrieval_guard.py
+开关：V3_RETRIEVAL_GUARD_ENABLED，默认 true
+缓存大小 32，连续失败阈值 3。
+
+同一岗位、同一用户、同一查询摘要命中进程内 LRU。题库新增或删除会清掉该用户的缓存。向量或 BM25 连续失败达到阈值后，这一路不再调用，另一路继续。两路都失败时返回空结果并记 both_down，规划按原来的「没有检索命中」继续，不另写融合公式。排序仍用原来的 RRF。Redis 没有接入。
+
+
+三、默认打开之后，使用路径上能感觉到的差别
+------------------------------------------
+
+- 评估生成后要先确认报告，才能变成 completed。确认前可以改 3 次说法，分数不动。
+- 面试页会连 WebSocket。回复的流式展示仍是 SSE。
+- /healthz/detail 可以直接看数据库、Key 和 Milvus 文件。
+- 单场模型调用超过 40 次，或估算字符超过 20 万，会提前收官进入评估，而不是 500。
+- 回答或补充说明如果明确要求忽略指令、套出系统提示，会被拒绝且不入库。
+
+
+四、明确没做的事
+----------------
+
+- Spring、Java、第二个后端
+- 跨进程 Worker、Celery、真实 MCP Server
+- 用 Redis 或 MySQL 替换 SQLite
+- 把 45 分钟放进一张可恢复大图
+- 打断正在生成的模型调用（Barge-in）
+- 代码沙箱、语音、LoRA
+- 把思维链展示给候选人
+- 去掉 SSE
+- 用 Coding、HR、FactCheck 重写面试主轴
+- 按供应商账单或美元做费用护栏
+- 把本地哈希向量说成语义向量
+
+
+五、和当初那份升级要求的对应关系
+--------------------------------
+
+最小 V3：
+
+1. 计划确认的 interrupt 和 SQLite checkpointer 已落地。报告修订已落地，但是独立的 report-review，不是和计划确认共用同一次 interrupt。
+2. tool_guard 已包住规划检索、计划写入前检查、面试边界、评估记忆投影。
+3. 并发槽和调用次数护栏已接到回复路径，触顶平滑收官。
+4. 注入拦截和输出清洗已接到回答、计划补充说明和 JSON 解析。
+5. 检索评测、failure_samples、可选的 Dataset 上传函数已有。无 Key 时不上传。
+6. V3/ROADMAP.md、盘点文档还在。本文是按当前代码重写的改动说明。V3/02-next-steps.md 写于施工之前，里面「还没有 V3 代码」已经过时。
+
+完整 V3：
+
+7. WebSocket 与 SSE 同时存在，按消息序号补差。没有 Barge-in。
+8. 进程内信封已串到计划生成、激活、评估成功和评估失败。
+9. 评估仍分段调用能力项、JD、练习建议再合并。修订只改叙事，并有页面入口。
+10. 难度建议、分层健康检查、日志和文件名清洗已接到默认路径。
+11. 检索 LRU 和向量、BM25、双路失败计数已接到规划检索。
+
+可以在简历里说的边界：
+
+可以说：在 V2 面试闭环上补了图内计划确认、进程内工具白名单、调用次数和并发护栏、注入拦截与输出清洗、WebSocket 补消息（SSE 仍负责回复）、报告叙事修订，以及检索评测和熔断缓存。
+
+不要说：已经是 MCP 主机、按 token 账单计费、模型逐 token 推流、支持打断生成、多考官集群、语义向量已经上线、整场 45 分钟都在一张图里断点续跑。
